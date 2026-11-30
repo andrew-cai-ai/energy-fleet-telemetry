@@ -1,0 +1,62 @@
+name: Verify telemetry stream
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        backend: [akka, pekko]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: sbt/setup-sbt@v1
+      - run: sbt -batch "$BACKEND/test" "$BACKEND/run 100 10 20 0" "$BACKEND/run 10 10 20 100"
+        env:
+          BACKEND: ${{ matrix.backend }}
+      - name: Measure Akka throughput on 100000 devices
+        if: matrix.backend == 'akka'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark
+          {
+            uname -a
+            lscpu
+            free -h
+            java -XshowSettings:vm -version
+            git rev-parse HEAD
+          } > benchmark/environment.txt 2>&1
+          # Each run forks a JVM. Keep the setup run outside the five samples.
+          scenario='akka/run 100000 10 20 0'
+          sbt -batch "$scenario" 2>&1 | tee benchmark/setup.log
+          sbt -batch "$scenario" "$scenario" "$scenario" "$scenario" "$scenario" 2>&1 | tee benchmark/runs.log
+          python3 - <<'PY'
+          import re
+          import statistics
+          from pathlib import Path
+
+          output = Path("benchmark/runs.log").read_text()
+          rows = re.findall(r"(?m)^(?:\[info\] )?(100000,10,1050000,1000000,50000,3990900,[0-9.]+,[0-9.]+,\d+)\s*$", output)
+          if len(rows) != 5:
+              raise SystemExit(f"Expected 5 successful workload samples, found {len(rows)}")
+          rates = [float(row.split(",")[7]) for row in rows]
+          median = statistics.median(rates)
+          summary = f"100,000 simulated devices, 1,050,000 inputs per run, median {median:,.1f} readings/s (5 runs)"
+          Path("benchmark/summary.txt").write_text(summary + "\n")
+          print(summary)
+          PY
+          cat benchmark/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Save Akka benchmark logs
+        if: always() && matrix.backend == 'akka'
+        uses: actions/upload-artifact@v4
+        with:
+          name: akka-100k-benchmark
+          path: benchmark/
+          if-no-files-found: ignore
+          retention-days: 30
